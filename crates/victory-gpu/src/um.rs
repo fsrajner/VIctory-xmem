@@ -249,24 +249,6 @@ static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
-
-/// The size of the driver's pages in pools of title memory:
-/// `VICTORY_POOL_GRAIN_KB` (a power of two from 64 to 2048), else 64 KiB.
-/// Each page is an object of its own, so the card's page tables see title
-/// memory in pieces of at most this size; larger pages (with the RADV of
-/// patches/mesa.grain.patch) let them map whole 2 MiB fragments. The pages
-/// moved between the card and the PC are still counted in 64 KiB, so a move
-/// takes the whole driver page with it.
-fn pool_grain() -> u64 {
-    static GRAIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *GRAIN.get_or_init(|| {
-        std::env::var("VICTORY_POOL_GRAIN_KB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|kb| kb.is_power_of_two() && (64..=2048).contains(kb))
-            .map_or(K64 as u64, |kb| kb << 10)
-    })
-}
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
 const PAGES: usize = 1 << 21;
@@ -805,7 +787,7 @@ impl Um {
             next: (&raw const alias).cast(),
             flags: 0,
             memory: self.anchor,
-            offset: pool_grain(),
+            offset: K64 as u64,
             size: bytes,
         };
         let mut out = std::ptr::null_mut();

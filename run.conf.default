@@ -124,11 +124,6 @@ VICTORY_CARD_PULL=
 # Also move to the card pages it was only shown, never read hot.
 VICTORY_PAGES_SEEN=
 
-# Driver page size of title memory pools in KiB (needs patches/mesa.grain.patch in RADV): larger pages map
-# as larger fragments on the card. Empty: 64.
-# choices: 64|256|1024|2048
-VICTORY_POOL_GRAIN_KB=
-
 # Stop a play run before the card driver's GTT limit on 16 GB APUs: one run
 # whose driver memory reaches the guard line is stopped instead of freezing
 # the desktop. Off by default.
