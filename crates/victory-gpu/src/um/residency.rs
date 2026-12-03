@@ -933,6 +933,19 @@ pub(super) fn line() -> Option<String> {
             .iter()
             .filter(|f| f.load(Ordering::Relaxed) & STRIKES != 0)
             .count();
+        // Pages the card read lately that are not on it, and those of them
+        // kept in the PC's memory for good (the processor took them down
+        // SETTLED times).
+        let (mut hot_down, mut hot_settled) = (0usize, 0usize);
+        for (flags, age) in paged.flags.iter().zip(paged.age.iter()) {
+            let flags = flags.load(Ordering::Relaxed);
+            if flags & ON_CARD == 0 && age.load(Ordering::Relaxed) < COLD {
+                hot_down += 1;
+                if (flags & STRIKES) >> 4 >= SETTLED {
+                    hot_settled += 1;
+                }
+            }
+        }
         pages += paged.pages();
         card += on;
         if paged.pages() >= 64 {
@@ -950,10 +963,18 @@ pub(super) fn line() -> Option<String> {
                 struck * K64 >> 20,
                 paged.bytes >> 20
             );
+            if hot_down != 0 {
+                let _ = write!(
+                    text,
+                    "(read not on the card {}, kept down {})",
+                    hot_down * K64 >> 20,
+                    hot_settled * K64 >> 20
+                );
+            }
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/struck by the processor/all, and of the read: MB not on the card, kept down for good):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),

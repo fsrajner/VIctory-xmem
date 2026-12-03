@@ -63,6 +63,7 @@ choices or the accepted range.
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
 | `VICTORY_PAGES_SEEN` | unset | 0, 1 | Also moves pages that were shown but never read hot to the GPU. Off by default because they filled VRAM at 8 MB/s (empirical) |
+| `VICTORY_POOL_GRAIN_KB` | `64` | 64, 256, 1024, 2048 | Driver page size of title memory pools. Larger pages let the GPU map title memory in larger fragments (fewer TLB misses). Needs the RADV built with `patches/mesa.grain.patch`. Paging still counts 64 KiB, so a move takes the whole page |
 | `VICTORY_GPU_GUARD` | unset | 0, 1 | Stop a play run before the card driver's GTT limit on 16 GB APUs, instead of letting the kernel freeze the desktop when it is reached. Off by default; `VICTORY_STEAMDECK=1` is its Steam Deck name |
 | `VICTORY_GPU_GUARD_PERCENT` | `85` | 80, 85, 90 | GTT percentage at which `VICTORY_GPU_GUARD` stops the run |
 | `VICTORY_RAM_GUARD_STALL` | `40` | 0, 20, 30, 40, 50 | With the guard on: RAM-pressure `full` percentage over 10 s that stops the run; 0 turns this off |

@@ -1,0 +1,48 @@
+# Pools of pages larger than 64 KiB (VICTORY_POOL_GRAIN_KB): CPU maps that start inside a page, pages aligned to their size.
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+index 0bde52c..2be8fe2 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -1197,7 +1197,9 @@ radv_amdgpu_um_pool_create(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um
+       union drm_amdgpu_gem_mmap map = {0};
+ 
+       create.in.bo_size = bytes;
+-      create.in.alignment = bytes == grain ? 65536 : 4096;
++      /* Whole pages aligned to their size (up to 2 MiB), so pages larger
++       * than 64 KiB can be one fragment in the card's page tables. */
++      create.in.alignment = bytes == grain ? MIN2(grain, 2ull << 20) : 4096;
+       create.in.domains = AMDGPU_GEM_DOMAIN_GTT | (card ? AMDGPU_GEM_DOMAIN_VRAM : 0);
+       create.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_EXPLICIT_SYNC |
+                                AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
+@@ -1342,13 +1344,18 @@ radv_amdgpu_um_cpu_map(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_
+    if (!bo->um_paged)
+       return mmap(addr, size, prot, MAP_SHARED | MAP_FIXED, bo->um_fd - 1, offset) != MAP_FAILED;
+ 
++   /* A map may start inside a page of the pool when its pages are larger
++    * than the title's 64 KiB (VICTORY_POOL_GRAIN_KB): the part of each page
++    * it covers. */
+    const uint64_t grain = 1ull << bo->um_grain;
+    for (uint64_t done = 0; done < size;) {
+       const uint64_t page = (offset + done) >> bo->um_grain;
+-      const uint64_t n = MIN2(size - done, radv_amdgpu_um_page_size(bo, page));
+-      if (mmap((char *)addr + done, n, prot, MAP_SHARED | MAP_FIXED, ws->fd, bo->um_page_maps[page]) == MAP_FAILED)
++      const uint64_t within = (offset + done) & (grain - 1);
++      const uint64_t n = MIN2(size - done, radv_amdgpu_um_page_size(bo, page) - within);
++      if (mmap((char *)addr + done, n, prot, MAP_SHARED | MAP_FIXED, ws->fd, bo->um_page_maps[page] + within) ==
++          MAP_FAILED)
+          return false;
+-      done += grain;
++      done += n;
+    }
+    return true;
+ }
+@@ -1448,8 +1455,7 @@ radv_amdgpu_winsys_bo_alias_map(struct radeon_winsys *_ws, struct radeon_winsys_
+    if (pool)
+       bo = radv_amdgpu_um_pool_find(um, pool);
+    const bool cpu = (prot & (PROT_READ | PROT_WRITE)) != 0;
+-   if (!bo || bo->base.is_virtual || offset + size > bo->base.size ||
+-       (bo->um_paged && cpu && (offset & ((1ull << bo->um_grain) - 1)))) {
++   if (!bo || bo->base.is_virtual || offset + size > bo->base.size || (bo->um_paged && cpu && (offset & 4095))) {
+       simple_mtx_unlock(&um->lock);
+       free(alias);
+       free(tail);
