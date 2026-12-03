@@ -1890,7 +1890,7 @@ mod host {
             }
             // A benchmark's Enter is also the first pad's A: with a pad
             // connected the start screen listens to it.
-            if slot == 0 && victory_core::bench::presses_enter() {
+            if slot == 0 && (victory_core::bench::presses_enter() || file_press()) {
                 pad.buttons |= A;
             }
             Some(pad)
@@ -1912,7 +1912,7 @@ mod host {
                 down.extend(held);
             }
             // A benchmark run gets past the start screens by itself.
-            if victory_core::bench::presses_enter() && !down.contains(&0x0D) {
+            if (victory_core::bench::presses_enter() || file_press()) && !down.contains(&0x0D) {
                 down.push(0x0D);
             }
             down.into_iter()
@@ -2156,6 +2156,60 @@ mod host {
     fn pad_needs_focus() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_PAD_FOCUS").is_none_or(|v| v != "0"))
+    }
+
+    /// Measuring aid: `VICTORY_ENTER_ON_FILE=<file>` holds Enter (A on the
+    /// first pad) for 0.2 s each time the file's modification time is new:
+    /// its appearing is one press, each `touch` one more (a measuring script
+    /// presses while the title waits on its start screen). After a press the
+    /// key is let go for at least as long, so each is an edge.
+    fn file_press() -> bool {
+        struct Press {
+            stamp: Option<std::time::SystemTime>,
+            started: Option<Instant>,
+            next_look: Option<Instant>,
+            presses: u32,
+        }
+        static SIGNAL: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_ENTER_ON_FILE").map(Into::into));
+        static STATE: Mutex<Press> = Mutex::new(Press {
+            stamp: None,
+            started: None,
+            next_look: None,
+            presses: 0,
+        });
+        const HELD: Duration = Duration::from_millis(200);
+        let Some(path) = SIGNAL.as_ref() else {
+            return false;
+        };
+        let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if let Some(started) = st.started {
+            if now.duration_since(started) < HELD {
+                return true;
+            }
+            st.started = None;
+            st.next_look = Some(now + HELD);
+        }
+        if st.next_look.is_some_and(|next| now < next) {
+            return false;
+        }
+        st.next_look = Some(now + Duration::from_millis(100));
+        let Some(stamp) = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
+        else {
+            return false;
+        };
+        if st.stamp == Some(stamp) {
+            return false;
+        }
+        st.stamp = Some(stamp);
+        st.presses += 1;
+        st.started = Some(now);
+        tracing::info!(path = %path.display(), press = st.presses, "pressing Enter/A for automated startup");
+        true
     }
 
     /// The foreground window if it belongs to our process.
