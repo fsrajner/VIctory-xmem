@@ -13,7 +13,7 @@ diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/wins
        create.in.domains = AMDGPU_GEM_DOMAIN_GTT | (card ? AMDGPU_GEM_DOMAIN_VRAM : 0);
        create.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_EXPLICIT_SYNC |
                                 AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
-@@ -1342,13 +1344,30 @@
+@@ -1342,13 +1344,35 @@
     if (!bo->um_paged)
        return mmap(addr, size, prot, MAP_SHARED | MAP_FIXED, bo->um_fd - 1, offset) != MAP_FAILED;
  
@@ -39,16 +39,21 @@ diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/wins
 +         char *whole = mmap(NULL, bytes, prot, MAP_SHARED, ws->fd, bo->um_page_maps[page]);
 +         if (whole == MAP_FAILED)
 +            return false;
-+         const bool moved = mremap(whole + within, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED;
-+         munmap(whole, bytes);
-+         if (!moved)
++         if (mremap(whole + within, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
++            munmap(whole, bytes);
 +            return false;
++         }
++         /* Only the parts left on either side: the hole the part left may
++          * already hold another thread's mapping. */
++         munmap(whole, within);
++         if (within + n < bytes)
++            munmap(whole + within + n, bytes - within - n);
 +      }
 +      done += n;
     }
     return true;
  }
-@@ -1448,8 +1467,7 @@
+@@ -1448,8 +1472,7 @@
     if (pool)
        bo = radv_amdgpu_um_pool_find(um, pool);
     const bool cpu = (prot & (PROT_READ | PROT_WRITE)) != 0;
