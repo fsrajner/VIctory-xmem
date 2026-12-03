@@ -350,6 +350,21 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// `VICTORY_SWEEP_SETTLE=1`: with submissions sent ahead, the sweep waits for
+/// a moment with nothing in the air, made by draining the card every 1.5 s
+/// (the old way). Off: it runs behind flights, as all it lets go of is
+/// retired.
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SWEEP_SETTLE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("the sweep drains the card behind flights (VICTORY_SWEEP_SETTLE=1)");
+        }
+        on
+    })
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -4493,9 +4508,20 @@ impl Host {
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if !sweep_settles() {
+            // Behind flights as well: all the sweep lets go of goes by
+            // `retire` (shadow windows, host copies, the pools' blocks), which
+            // waits for every submission begun or in the line to finish, and
+            // a staging buffer goes only when no list holds it. Nothing it
+            // frees can be read by a flight, so no moment with nothing in
+            // the air is needed (`sweep` keeps itself to once a second).
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+            // with nothing in the air: one is made for the sweep
+            // (`VICTORY_SWEEP_SETTLE=1`). The card drains: 42 ms of waiting
+            // every 1.5 s at 30 fps with frame generation (dec3 run).
             self.settle(WHY_SYNC);
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -10251,6 +10277,18 @@ mod batch {
     }
 }
 
+/// How many long frames get a line (`VICTORY_LONG_FRAMES`, 50,000 by
+/// default: hours of play at two a second; 5,000 ran out 20 minutes in).
+fn long_frames_told() -> u64 {
+    static TOLD_MOST: OnceLock<u64> = OnceLock::new();
+    *TOLD_MOST.get_or_init(|| {
+        std::env::var("VICTORY_LONG_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(50_000)
+    })
+}
+
 /// A frame that took 50 ms or more from the present before it, with what
 /// its own time went to (counters the second's line takes and clears are
 /// read here as they stand: a frame across that take shows less): to find
@@ -10270,7 +10308,7 @@ fn long_frame() {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, before)) = last.replace((now, counts)) {
         let ms = now.duration_since(at).as_secs_f64() * 1000.0;
-        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 5000 {
+        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < long_frames_told() {
             let d: Vec<u64> = counts
                 .iter()
                 .zip(before)
