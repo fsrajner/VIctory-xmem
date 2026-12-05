@@ -89,6 +89,8 @@ struct Card {
     dirty: Mutex<Vec<(usize, usize)>>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// Identity of this copy, not its reusable guest address.
+    owner: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes.
     size: u64,
     /// Whether the side shaders see is in the card's own memory (else in
@@ -108,6 +110,40 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// Only dirty copies are queued. The existing per-copy dirty mutex orders
+/// publication with the drain; the queue lock is never held while draining.
+static DIRTY_CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+fn event_dirty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EVENT_DIRTY_SHADOWS"))
+}
+
+fn publish_dirty<T>(
+    touched: &std::sync::atomic::AtomicBool,
+    owner: &std::sync::Weak<T>,
+    queue: &Mutex<Vec<std::sync::Weak<T>>>,
+) {
+    // Caller holds the dirty-range lock. A new notification is required
+    // only when the previous generation has been drained.
+    if !touched.swap(true, Ordering::AcqRel) {
+        queue.lock().unwrap_or_else(|e| e.into_inner()).push(owner.clone());
+    }
+}
+
+fn drain_dirty(
+    touched: &std::sync::atomic::AtomicBool,
+    ranges: &Mutex<Vec<(usize, usize)>>,
+) -> Vec<(usize, usize)> {
+    let mut dirty = ranges.lock().unwrap_or_else(|e| e.into_inner());
+    touched.store(false, Ordering::Release);
+    joined(std::mem::take(&mut *dirty))
+}
+
+fn take_pending<T>(queue: &Mutex<Vec<std::sync::Weak<T>>>) -> Vec<std::sync::Weak<T>> {
+    std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were.
@@ -133,6 +169,19 @@ pub(crate) fn card_stats() -> [u64; 4] {
 /// side (`Host::card_before`).
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
+    if event_dirty_on() {
+        for weak in take_pending(&DIRTY_CARDED) {
+            let Some(shadow) = weak.upgrade() else { continue };
+            let Some(card) = &shadow.card else { continue };
+            let ranges = drain_dirty(&card.touched, &card.dirty);
+            if !ranges.is_empty() {
+                out.push((shadow, ranges));
+            }
+        }
+        // Preserve the original registration/creation ordering.
+        out.sort_unstable_by_key(|(shadow, _)| shadow.id);
+        return out;
+    }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
@@ -185,12 +234,11 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect()
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if event_dirty_on() {
+        carded.retain(|weak| weak.strong_count() != 0);
+    }
+    carded.iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1415,7 +1463,11 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        if event_dirty_on() && let Some(owner) = card.owner.get() {
+            publish_dirty(&card.touched, owner, &DIRTY_CARDED);
+        } else {
+            card.touched.store(true, Ordering::Release);
+        }
     }
 
     /// `bytes` were put into title memory at `address`, and the submission
@@ -1843,14 +1895,20 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         staging,
         dirty: Mutex::default(),
         touched: Default::default(),
+        owner: Default::default(),
         size,
         on_card,
     });
     let shadow = Arc::new(shadow);
-    CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Arc::downgrade(&shadow));
+    let weak = Arc::downgrade(&shadow);
+    if event_dirty_on() {
+        let _ = shadow.card.as_ref().unwrap().owner.set(weak.clone());
+    }
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if event_dirty_on() && carded.len() % 256 == 255 {
+        carded.retain(|w| w.strong_count() != 0);
+    }
+    carded.push(weak);
     Some(shadow)
 }
 
@@ -1958,6 +2016,7 @@ impl Shadow {
             staging: none(),
             dirty: Mutex::default(),
             touched: Default::default(),
+            owner: Default::default(),
             size: len,
             on_card: false,
         });
@@ -2062,4 +2121,102 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod event_dirty_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct CopyState {
+        dirty: Mutex<Vec<(usize, usize)>>,
+        touched: AtomicBool,
+    }
+
+    fn write(copy: &Arc<CopyState>, range: (usize, usize), q: &Mutex<Vec<std::sync::Weak<CopyState>>>) {
+        let mut dirty = copy.dirty.lock().unwrap();
+        dirty.push(range);
+        publish_dirty(&copy.touched, &Arc::downgrade(copy), q);
+    }
+
+    #[test]
+    fn event_dirty_exact_concurrent_generations() {
+        let q = Mutex::new(Vec::new());
+        let copy = Arc::new(CopyState::default());
+        let alias = copy.clone();
+        let other = Arc::new(CopyState::default());
+        std::thread::scope(|scope| {
+            scope.spawn(|| for i in 0..128 { write(&copy, (i*4, i*4+4), &q); });
+            scope.spawn(|| for i in 128..256 { write(&alias, (i*4, i*4+4), &q); });
+            scope.spawn(|| write(&other, (0, 4), &q));
+        });
+        let queued = take_pending(&q);
+        assert_eq!(queued.len(), 2);
+        // A write between taking the queue and draining this generation
+        // belongs to that generation and cannot disappear.
+        write(&copy, (1024, 1028), &q);
+        assert!(take_pending(&q).is_empty());
+        for item in queued {
+            let item = item.upgrade().unwrap();
+            let ranges = drain_dirty(&item.touched, &item.dirty);
+            if Arc::ptr_eq(&item, &copy) { assert_eq!(ranges, vec![(0, 1028)]); }
+            else { assert_eq!(ranges, vec![(0, 4)]); }
+        }
+        write(&alias, (8, 12), &q);
+        let queued = take_pending(&q);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(drain_dirty(&copy.touched, &copy.dirty), vec![(8, 12)]);
+        // Retirement cannot cause a new copy at the same guest address
+        // to inherit old pending writes.
+        write(&other, (0, 64), &q);
+        drop(other);
+        assert!(take_pending(&q)[0].upgrade().is_none());
+    }
+
+    #[test]
+    fn event_dirty_sparse_paired() {
+        use std::{hint::black_box,time::Instant};
+        for n in [64usize, 1024, 8192] {
+            for active in [1usize, n/4, n] {
+                let copies: Vec<_> = (0..n).map(|_| Arc::new(CopyState::default())).collect();
+                let q = Mutex::new(Vec::new());
+                let run = |event: bool| {
+                    let started = Instant::now();
+                    let mut sum = 0usize;
+                    for k in 0..64 {
+                        for i in 0..active {
+                            let at = (k+i) % n;
+                            if event { write(&copies[at], (0, 64), &q); }
+                            else {
+                                let mut d = copies[at].dirty.lock().unwrap();
+                                d.push((0,64));
+                                copies[at].touched.store(true, Ordering::Release);
+                            }
+                        }
+                        if event {
+                            for weak in take_pending(&q) {
+                                let c = weak.upgrade().unwrap();
+                                sum += drain_dirty(&c.touched, &c.dirty).iter().map(|(a,b)| b-a).sum::<usize>();
+                            }
+                        } else {
+                            for c in &copies {
+                                if c.touched.swap(false, Ordering::AcqRel) {
+                                    sum += joined(std::mem::take(&mut *c.dirty.lock().unwrap())).iter().map(|(a,b)| b-a).sum::<usize>();
+                                }
+                            }
+                        }
+                    }
+                    let ns = started.elapsed().as_nanos();
+                    assert_eq!(black_box(sum), active*64*64);
+                    ns
+                };
+                for block in 0..8 {
+                    for event in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                        println!("EVENT_DIRTY n={n} active={active} block={block} event={event} ns={}",run(event));
+                    }
+                }
+            }
+        }
+    }
 }
