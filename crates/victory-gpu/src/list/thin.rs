@@ -51,6 +51,14 @@ fn split_on() -> bool {
     })
 }
 
+fn split_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_SPLIT_CENSUS").is_some_and(|v| v == "1"))
+}
+
+// graphics closed, compatible, large, large compatible queued, actually split
+static SPLIT_CENSUS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -72,6 +80,7 @@ pub(super) struct Front {
     submitted: bool,
     split: Option<SplitPlan>,
     later: Option<Arc<Recording>>,
+    census_chunks: usize,
 }
 
 impl Drop for Front {
@@ -103,7 +112,8 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
-        self.split = (kind == 0 && split_on()).then(SplitPlan::default);
+        self.census_chunks = 0;
+        self.split = (kind == 0 && (split_on() || split_census())).then(SplitPlan::default);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -158,7 +168,10 @@ impl Front {
             .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
-        let checkpoint = self.split.as_ref().and_then(SplitPlan::checkpoint);
+        if split_census() {
+            self.census_chunks = self.census_chunks.saturating_add(1);
+        }
+        let checkpoint = if split_on() { self.split.as_ref().and_then(SplitPlan::checkpoint) } else { None };
         if self.split.as_mut().is_some_and(|plan| !plan.follow(&words)) {
             self.split = None;
         }
@@ -180,8 +193,21 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
-        if self.split.take().is_some() {
+        let compatible = self.split.take().is_some();
+        if split_census() && let Some(recording) = &self.recording && recording.kind == 0 {
+            let inner = held(&recording.inner);
+            let large = self.census_chunks >= SPLIT_MIN_CHUNKS;
+            let queued = compatible && inner.scheduled && !inner.waiting_for_back && !inner.closed
+                && inner.chunks.len() >= SPLIT_MIN_CHUNKS;
+            for (counter, yes) in SPLIT_CENSUS.iter().zip([true, compatible, large, queued, false]) {
+                if yes { counter.fetch_add(1, Relaxed); }
+            }
+        }
+        if compatible && split_on() {
             self.try_split_closed();
+            if split_census() && self.later.is_some() {
+                SPLIT_CENSUS[4].fetch_add(1, Relaxed);
+            }
         }
     }
 
@@ -515,6 +541,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 pub(crate) fn line(frames: f64) {
     if !on() {
         return;
+    }
+    if split_census() {
+        let c = SPLIT_CENSUS.each_ref().map(|n| n.swap(0, Relaxed));
+        tracing::info!(closed=c[0], compatible=c[1], large=c[2], eligible_queued=c[3], split=c[4],
+            frames, "thin split census: actual closed graphics lists since last frame line");
     }
     let s: Vec<f64> = STATS
         .iter()
