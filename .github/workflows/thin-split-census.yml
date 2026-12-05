@@ -15,6 +15,7 @@ jobs:
       - name: Native render oracle with census enabled
         shell: bash
         env:
+          VICTORY_D3D12_WARP: '1'
           VICTORY_THIN_SPLIT: '1'
           VICTORY_THIN_SPLIT_CENSUS: '1'
         run: |
