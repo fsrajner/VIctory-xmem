@@ -91,6 +91,8 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// Identity of this copy, not its reusable guest address.
     owner: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    // Registry insertion order, which can differ from allocation order.
+    registry_order: std::sync::atomic::AtomicU64,
     /// The buffers' bytes.
     size: u64,
     /// Whether the side shaders see is in the card's own memory (else in
@@ -261,7 +263,9 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
                     out.push((shadow, ranges));
                 }
             }
-            out.sort_unstable_by_key(|(shadow, _)| shadow.id);
+            out.sort_unstable_by_key(|(shadow, _)| {
+                shadow.card.as_ref().unwrap().registry_order.load(Ordering::Relaxed)
+            });
             return out;
         }
     }
@@ -1990,6 +1994,7 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         touched: Default::default(),
         owner: Default::default(),
+        registry_order: Default::default(),
         size,
         on_card,
     });
@@ -2001,6 +2006,10 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     if event_dirty_on() && carded.len() % 256 == 255 {
         carded.retain(|w| w.strong_count() != 0);
+    }
+    if event_dirty_on() {
+        static NEXT_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        shadow.card.as_ref().unwrap().registry_order.store(NEXT_ORDER.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
     }
     carded.push(weak);
     if event_dirty_on() {
@@ -2114,6 +2123,7 @@ impl Shadow {
             dirty: Mutex::default(),
             touched: Default::default(),
             owner: Default::default(),
+            registry_order: Default::default(),
             size: len,
             on_card: false,
         });
