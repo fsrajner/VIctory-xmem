@@ -63,6 +63,8 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
+| `VICTORY_RESIDENCY_STICKY` | unset | 0, 1 | Stops pages going to the card only to come back when the CPU touches them: a pool (not write-combined) whose recent promotions mostly came back sends only its 16 hottest pages a pass until that falls under a quarter, a page a touch brought down waits 10 s before it goes up again, and at most 64 pages go down for a touch a pass. Paging (AMD with this repo's Mesa) only |
+| `VICTORY_KICK_SPLIT` | unset | 0, 32, 64, 128 (pages) | Sends a paging pass's moves to the driver in chunks of at most so many 64 KiB pages instead of all at once, so no single move holds the card's page tables for long. Paging only |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
 | `VICTORY_GEOMETRY_ON_CARD` | unset | 1, views | Copies each buffer the title places from its streaming heap (vertex, index, meshlet and instance data, final once placed) once into card memory and points the card at the copy; the title's CPU keeps its own bytes. `views`: the root views the title sets from a buffer's CPU address keep reading it over the bus. Refuses, and says so, on any build but Series X 1.0.2.1. Counts in the `stats: geometry on card` line. Off by default |
