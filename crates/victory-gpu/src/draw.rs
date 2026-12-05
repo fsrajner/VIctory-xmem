@@ -4551,6 +4551,8 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        #[cfg(feature = "diagnostics")]
+        dims_note(&p.name, "direct", x, y, z);
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         drop(_sample);
@@ -5986,6 +5988,10 @@ impl State {
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
         );
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            dims_note(&p.name, "indirect max/stride", max, stride, 0);
+        }
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -6584,4 +6590,24 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Diagnostics: `VICTORY_DISPATCH_DIMS=<text>`: every 32nd dispatch of a pipeline whose name holds
+/// the text, with its group counts (direct) or its record count (indirect), in the log.
+#[cfg(feature = "diagnostics")]
+fn dims_note(name: &str, what: &str, x: u32, y: u32, z: u32) {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+    static WANT: OnceLock<Option<String>> = OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let Some(want) = WANT.get_or_init(|| std::env::var("VICTORY_DISPATCH_DIMS").ok()) else {
+        return;
+    };
+    if !name.contains(want.as_str()) {
+        return;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n % 32 == 0 {
+        tracing::info!(name, what, x, y, z, n, "dispatch dims");
+    }
 }
