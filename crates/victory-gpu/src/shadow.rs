@@ -270,12 +270,21 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.load(Ordering::Acquire))
-            .map(|c| drain_dirty(&c.touched, &c.dirty))
-            .unwrap_or_default();
+        let ranges = if event {
+            shadow.card.as_ref()
+                .filter(|c| c.touched.load(Ordering::Acquire))
+                .map(|c| drain_dirty(&c.touched, &c.dirty))
+                .unwrap_or_default()
+        } else {
+            // Keep the original non-opt-in path intact.
+            shadow.card.as_ref()
+                .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+                .map(|c| {
+                    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    joined(std::mem::take(&mut *dirty))
+                })
+                .unwrap_or_default()
+        };
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
@@ -2357,7 +2366,7 @@ mod adaptive_upload_tests {
                     // Previous arm completed and verified, so no outstanding
                     // queue entries can depend on the previous admission mode.
                     TEST_EVENT_MODE.with(|m| m.set(Some(true)));
-                    let _ = card_dirty();
+                    assert!(card_dirty().is_empty());
                     DIRTY_CARDED.after_scan(0,n);
                     TEST_EVENT_MODE.with(|m| m.set(Some(event)));
                     let mut expected = vec![0u8;n*256];
@@ -2369,19 +2378,29 @@ mod adaptive_upload_tests {
                     list.close();
                     host.execute(&[&list]);
                     list.reset();
+                    // The initial full seed is not part of a measured
+                    // sparse epoch. Use four successive fenced submissions
+                    // to include dense prediction and steady-state costs.
+                    if event {
+                        assert!(card_dirty().is_empty());
+                        DIRTY_CARDED.after_scan(0,n);
+                    }
                     let before = CARD_STATS[0].load(Ordering::Relaxed);
                     let start = Instant::now();
-                    for i in 0..active {
-                        let value = seed.wrapping_add(i as u8);
-                        unsafe { std::ptr::write_bytes(copies[i].data,value,256); }
-                        copies[i].card_changed_runs(std::iter::once((0,256)));
-                        expected[i*256..(i+1)*256].fill(value);
+                    for turn in 0..4 {
+                        for i in 0..active {
+                            let at = (turn * active + i) % n;
+                            let value = seed.wrapping_add(at as u8).wrapping_add(turn as u8);
+                            unsafe { std::ptr::write_bytes(copies[at].data,value,256); }
+                            copies[at].card_changed_runs(std::iter::once((0,256)));
+                            expected[at*256..(at+1)*256].fill(value);
+                        }
+                        list.close();
+                        host.execute(&[&list]);
+                        list.reset();
                     }
-                    list.close();
-                    host.execute(&[&list]);
                     let ns = start.elapsed().as_nanos();
-                    assert_eq!(CARD_STATS[0].load(Ordering::Relaxed)-before,(active*256) as u64);
-                    list.reset();
+                    assert_eq!(CARD_STATS[0].load(Ordering::Relaxed)-before,(4*active*256) as u64);
                     // Read every destination independently after the timed
                     // submission, including the clean copies.
                     for (i,sh) in copies.iter().enumerate() {
